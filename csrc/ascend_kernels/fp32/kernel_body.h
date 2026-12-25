@@ -828,7 +828,7 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
     for (uint32_t stage = 0; stage < NUM_STAGES; ++stage) {
         stage_free_events[stage] = event_t(Flags::INPUT_STAGE_FREE_BASE + stage);
         // Prime the free counters so the first round's wait_flag() can pair with a set.
-        set_flag(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
+        asc_sync_notify(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
     }
     // MTE2 -> V: one named ID per warmup page, in a range disjoint from the stages.
     for (uint32_t page = 0; page < NUM_WARMUP_PAGES; ++page)
@@ -838,25 +838,24 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
         if (valid_len != 0) {
             static_assert(MAX_TOPK * sizeof(float) <= sizeof(ub.overlay.input_staging),
                           "the short row must fit in the input staging");
-            wait_flag(PIPE_V, PIPE_MTE2, stage_free_events[0]);
-            copy_gm_to_ubuf_align_v2(ub.overlay.input_staging, row_in, 0, 1,
+            asc_sync_wait(PIPE_V, PIPE_MTE2, stage_free_events[0]);
+            asc_copy_gm2ub_align(ub.overlay.input_staging, row_in, 1,
                                      valid_len * sizeof(float), 0, 0, false,
-                                     static_cast<uint8_t>(
-                                         LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+                                     asc_load_l2_cache_mode::NOTALLOC_CLEAN,
                                      valid_len * sizeof(float), valid_len * sizeof(float));
             event_t stage_full = event_t(Flags::INPUT_STAGE_FULL_BASE);
-            set_flag(PIPE_MTE2, PIPE_V, stage_full);
-            wait_flag(PIPE_MTE2, PIPE_V, stage_full);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, stage_full);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, stage_full);
         }
         if (return_value)
             prepare_short_row_vf<true>(ub, valid_len, topk, value_oob_fill, idx_oob_fill);
         else
             prepare_short_row_vf<false>(ub, valid_len, topk, value_oob_fill, idx_oob_fill);
-        if (valid_len != 0) set_flag(PIPE_V, PIPE_MTE2, stage_free_events[0]);
+        if (valid_len != 0) asc_sync_notify(PIPE_V, PIPE_MTE2, stage_free_events[0]);
     } else {
         const uint32_t num_shuffle_pages = ceil_div(valid_len, SHUFFLE_PAGE_SIZE);
         ascendc_assert(num_shuffle_pages <= MAX_SHUFFLE_PAGES, "topk shuffle page map overflow");
-        const uint64_t input_hash = ld_dev(reinterpret_cast<__gm__ uint64_t*>(row_in), int16_t(0));
+        const uint64_t input_hash = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(row_in));
         const uint64_t permutation_seed = input_hash ^ uint64_t(valid_len);
         const ShufflePermutationGenerator<NUM_WARMUP_PAGES, SHUFFLE_PAGE_SIZE> permutation{
             valid_len, permutation_seed};
@@ -870,13 +869,12 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
             const uint32_t page_offset = physical_page.start_offset;
             const uint32_t page_count = physical_page.len;
             auto* warmup_destination = ub.candidate_value + logical_page_id * SHUFFLE_PAGE_SIZE;
-            copy_gm_to_ubuf_align_v2(warmup_destination, row_in + page_offset, 0, 1,
+            asc_copy_gm2ub_align(warmup_destination, row_in + page_offset, 1,
                                      page_count * sizeof(float), 0, 0, false,
-                                     static_cast<uint8_t>(
-                                         LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+                                     asc_load_l2_cache_mode::NOTALLOC_CLEAN,
                                      page_count * sizeof(float), page_count * sizeof(float));
-            set_flag(PIPE_MTE2, PIPE_V, warmup_events[logical_page_id]);
-            wait_flag(PIPE_MTE2, PIPE_V, warmup_events[logical_page_id]);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, warmup_events[logical_page_id]);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, warmup_events[logical_page_id]);
             if (logical_page_id == 0)
                 build_high_histogram_vf<true>(ub, warmup_destination, page_count, topk);
             else
@@ -887,11 +885,11 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
 
         // The page map is written by the scalar core and read by the vector core, and the two run concurrently, so the hand-off needs an explicit S->V event. Signal it as soon as the stores are issued and only wait right before the first VF that reads the map.
         event_t page_map_ready = event_t(Flags::PAGE_MAP_READY);
-        set_flag(PIPE_S, PIPE_V, page_map_ready);
+        asc_sync_notify(PIPE_S, PIPE_V, page_map_ready);
 
         const uint32_t stable_pages = num_shuffle_pages - num_warmup_pages;
         const uint32_t stable_blocks = ceil_div(stable_pages, PAGES_PER_BLOCK);
-        wait_flag(PIPE_S, PIPE_V, page_map_ready);
+        asc_sync_wait(PIPE_S, PIPE_V, page_map_ready);
         build_warmup_index_vf(ub, num_warmup_elements);
         // `IS_WARMUP` already forces the radix rebuild below, so there is no separate
         // "finalize" variant to pick here.
@@ -899,7 +897,7 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
         ub.state.result_count = aligned(topk, VST_VLD_ALIGN_ELEMENTS);
         for (uint32_t stable_idx = 0; stable_idx < stable_blocks; ++stable_idx) {
             const uint32_t stage = stable_idx % NUM_STAGES;
-            wait_flag(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
+            asc_sync_wait(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
             auto* block_destination = ub.overlay.input_staging + stage * BLOCK_SIZE;
             uint32_t count = 0;
             for (uint32_t page = 0; page < PAGES_PER_BLOCK; ++page) {
@@ -909,28 +907,28 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
                 const ShufflePage physical_page = permutation.get_page_id(logical_page_id);
                 const uint32_t page_offset = physical_page.start_offset;
                 const uint32_t page_count = physical_page.len;
-                copy_gm_to_ubuf_align_v2(
-                    block_destination + page * SHUFFLE_PAGE_SIZE, row_in + page_offset, 0, 1,
+                asc_copy_gm2ub_align(
+                    block_destination + page * SHUFFLE_PAGE_SIZE, row_in + page_offset, 1,
                     page_count * sizeof(float), 0, 0, false,
-                    static_cast<uint8_t>(LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN),
+                    asc_load_l2_cache_mode::NOTALLOC_CLEAN,
                     page_count * sizeof(float), page_count * sizeof(float));
                 // Block-aligned page-map slot (see SHUFFLE_PAGE_CAPACITY in config.h).
                 const uint32_t virtual_page_id = (stable_idx + 1) * PAGES_PER_BLOCK + page;
                 ub.shuffle_page_ids[virtual_page_id] = page_offset;
                 count += page_count;
             }
-            set_flag(PIPE_S, PIPE_V, page_map_ready);
+            asc_sync_notify(PIPE_S, PIPE_V, page_map_ready);
             event_t stage_full = event_t(Flags::INPUT_STAGE_FULL_BASE + stage);
-            set_flag(PIPE_MTE2, PIPE_V, stage_full);
-            wait_flag(PIPE_MTE2, PIPE_V, stage_full);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, stage_full);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, stage_full);
             const uint32_t page_base = (stable_idx + 1) * PAGES_PER_BLOCK;
             const bool finalize = stable_idx + 1 == stable_blocks;
-            wait_flag(PIPE_S, PIPE_V, page_map_ready);
+            asc_sync_wait(PIPE_S, PIPE_V, page_map_ready);
             if (finalize)
                 select_candidates_vf<false, true>(ub, topk, 0, count, page_base, stage);
             else
                 select_candidates_vf<false, false>(ub, topk, 0, count, page_base, stage);
-            set_flag(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
+            asc_sync_notify(PIPE_V, PIPE_MTE2, stage_free_events[stage]);
         }
     }
 
@@ -938,7 +936,7 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
     // `accumulate_nan_lane_count` calls above, so the wait below is satisfied early and the scalar
     // core never blocks on the index preparation, the sort or the output copies that follow.
     event_t nan_lane_count_ready = event_t(Flags::NAN_LANE_COUNT_READY);
-    set_flag(PIPE_V, PIPE_S, nan_lane_count_ready);
+    asc_sync_notify(PIPE_V, PIPE_S, nan_lane_count_ready);
 
     const uint32_t valid_count = valid_len < topk ? valid_len : topk;
     prepare_index_vf(ub, topk, valid_count, output_idx_offset);
@@ -1006,22 +1004,22 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
 
     if (return_value) {
         event_t value_ready = event_t(Flags::OUTPUT_READY);
-        set_flag(PIPE_V, PIPE_MTE3, value_ready);
-        wait_flag(PIPE_V, PIPE_MTE3, value_ready);
-        copy_ubuf_to_gm_align_v2(
-            row_out_value, output_value, 0, 1, topk * sizeof(float),
-            static_cast<uint8_t>(ST_L2CacheType::L2_CACHE_HINT_NORMAL_FV), topk * sizeof(float),
+        asc_sync_notify(PIPE_V, PIPE_MTE3, value_ready);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, value_ready);
+        asc_copy_ub2gm_align(
+            row_out_value, output_value, 1, topk * sizeof(float),
+            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, topk * sizeof(float),
             topk * sizeof(float));
     }
     store_index(ub, reinterpret_cast<__ubuf__ int32_t*>(output_index), row.row_out_index, topk);
 
     // Already satisfied: the flag was raised before the output work, and nothing after that point
     // touches the counter.
-    wait_flag(PIPE_V, PIPE_S, nan_lane_count_ready);
+    asc_sync_wait(PIPE_V, PIPE_S, nan_lane_count_ready);
     const bool has_nan = ub.state.nan_lane_count != 0;
     if (has_nan) {
         if (row.abort_when_nan_found) {
-            printf("[topk_select] NaN detected at batch index %u\n", get_block_idx());
+            printf("[topk_select] NaN detected at batch index %u\n", block_idx);
             trap();
         } else {
             // Exception path: the index output in GM was already written with the regular
@@ -1042,7 +1040,7 @@ __aicore__ void Kernel<CONFIG>::run(const RowArgs& row) {
 // One row = one block.
 template <Config CONFIG>
 __aicore__ inline void run_topk_select_row(const TopkSelectArgs& args) {
-    const uint32_t row_idx = get_block_idx();
+    const uint32_t row_idx = block_idx;
     RowArgs row;
     const uint32_t raw_valid_len =
         args.end_ptr == nullptr ? args.vocab_size : static_cast<uint32_t>(args.end_ptr[row_idx]);
@@ -1142,11 +1140,12 @@ __aicore__ void Kernel<CONFIG>::store_index(__ubuf__ Ub& ub, __ubuf__ int32_t* s
         copy_bytes = count * sizeof(int64_t);
     }
     event_t output_ready = event_t(Flags::OUTPUT_READY);
-    set_flag(PIPE_V, PIPE_MTE3, output_ready);
-    wait_flag(PIPE_V, PIPE_MTE3, output_ready);
-    copy_ubuf_to_gm_align_v2(out, copy_source, 0, 1, copy_bytes,
-                             static_cast<uint8_t>(ST_L2CacheType::L2_CACHE_HINT_NORMAL_FV),
-                             copy_bytes, copy_bytes);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, output_ready);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, output_ready);
+    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(out),
+                         reinterpret_cast<__ubuf__ uint8_t*>(copy_source), 1, copy_bytes,
+                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                         copy_bytes, copy_bytes);
 }
 
 }  // namespace topk_select_ascend_fp32
